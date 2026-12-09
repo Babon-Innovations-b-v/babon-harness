@@ -341,8 +341,9 @@ def _a_push_waits_while_the_deploy_queue_is_long_and_an_unblocking_commit_goes()
 
 
 # From agent_close and wait_guard (2026-11-19: sub-agents left open for hours, waiting on their own background work or
-# never stopped). The answers are the rule's: a sub-agent hears the hand-back rule, a finished background one is said
-# to the session that started it twice at most, a TaskStop crosses it off; never a block.
+# never stopped; 2026-12-09: one sat idle two hours while its starter was quiet too). The answers are the rule's: a
+# sub-agent hears the hand-back rule; its stop while it holds background work is refused once; it is then said to the
+# session that started it, whose own stop is refused once; a TaskStop crosses it off; a finished one is never said.
 
 def _agent_close(payload, ledger):
     import os
@@ -351,27 +352,46 @@ def _agent_close(payload, ledger):
     done = subprocess.run([sys.executable, str(hooks / "agent_close.py")], input=json.dumps(payload), text=True,
                           capture_output=True, env=dict(os.environ, AGENT_CLOSE_DIR=str(ledger)))
     assert done.returncode == 0, done.stderr
-    return json.loads(done.stdout)["hookSpecificOutput"]["additionalContext"] if done.stdout.strip() else ""
+    if not done.stdout.strip():
+        return ""
+    said = json.loads(done.stdout)
+    if said.get("decision") == "block":
+        return f"block: {said['reason']}"
+    return said["hookSpecificOutput"]["additionalContext"]
 
 
-def _a_sub_agent_hands_back_and_a_finished_one_is_said_until_closed(tmp_path):
+def _a_sub_agent_holding_its_work_is_sent_back_and_its_starter_must_watch_it(tmp_path):
     import subprocess
-    ledger, transcript = tmp_path / "ledger", tmp_path / "s1" / "subagents" / "agent-a1.jsonl"
-    transcript.parent.mkdir(parents=True)
-    transcript.write_text(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Done."}]}}))
-    transcript.with_suffix(".meta.json").write_text(json.dumps({"requestShape": "background"}))
+    ledger, folder = tmp_path / "ledger", tmp_path / "s1" / "subagents"
+    folder.mkdir(parents=True)
+    launch = {"type": "user", "message": {"content": [{"type": "tool_result", "content": (
+        "Command running in background with ID: bcopy1. Output is being written to: x")}]}}
+    finished = {"type": "assistant", "message": {"content": [{"type": "text", "text": "Done."}]}}
+    transcript, other = folder / "agent-a1.jsonl", folder / "agent-a2.jsonl"
+    for file, entry in ((transcript, launch), (other, finished)):
+        file.write_text(json.dumps(entry) + "\n")
+        file.with_suffix(".meta.json").write_text(json.dumps({"requestShape": "background"}))
     assert "Never end your turn" in _agent_close({"hook_event_name": "SubagentStart", "agent_id": "a1"}, ledger)
     background = {"hook_event_name": "PreToolUse", "tool_name": "Bash",
                   "tool_input": {"command": "cp -r a b", "run_in_background": True}}
     assert "detached" in _agent_close(dict(background, agent_id="a1"), ledger)
     assert _agent_close(background, ledger) == ""
     stop = {"hook_event_name": "SubagentStop", "agent_id": "a1", "agent_transcript_path": str(transcript)}
+    again = dict(stop, stop_hook_active=True)
     call = {"hook_event_name": "PostToolUse", "session_id": "s1", "tool_name": "Read", "tool_input": {}}
-    assert _agent_close(stop, ledger) == "" and _agent_close(dict(call, agent_id="a9"), ledger) == ""
-    assert "TaskStop (task_id a1)" in _agent_close(call, ledger)
+    session_stop = {"hook_event_name": "Stop", "session_id": "s1"}
+    refused = _agent_close(stop, ledger)
+    assert refused.startswith("block:") and "bcopy1" in refused
+    assert _agent_close(again, ledger) == "" and _agent_close(dict(call, agent_id="a9"), ledger) == ""
+    assert "holding its own background work (bcopy1)" in _agent_close(call, ledger)
+    watched = _agent_close(session_stop, ledger)
+    assert watched.startswith("block:") and "a1" in watched and "Monitor" in watched
+    assert _agent_close(session_stop, ledger) == ""
     _agent_close({"hook_event_name": "PreToolUse", "session_id": "s1", "tool_name": "TaskStop",
                   "tool_input": {"task_id": "a1"}}, ledger)
-    assert _agent_close(stop, ledger) == "" and _agent_close(call, ledger) == ""
+    assert _agent_close(again, ledger) == "" and _agent_close(call, ledger) == ""
+    finished_stop = {"hook_event_name": "SubagentStop", "agent_id": "a2", "agent_transcript_path": str(other)}
+    assert _agent_close(finished_stop, ledger) == "" and _agent_close(call, ledger) == ""
     wait = subprocess.run([sys.executable, str(pathlib.Path(__file__).resolve().parent.parent / "wait_guard.py")],
                           input=json.dumps({"tool_name": "Bash", "agent_id": "a1",
                                             "tool_input": {"command": "sleep 400; ls"}}),
@@ -527,7 +547,7 @@ CASES = [
     *_cases(_a_second_issue_for_open_work_is_refused),
     *_cases(_a_push_waits_while_the_deploy_queue_is_long_and_an_unblocking_commit_goes),
     *_cases(_a_push_is_refused_only_for_a_red_it_adds_to_main),
-    *_cases(_a_sub_agent_hands_back_and_a_finished_one_is_said_until_closed),
+    *_cases(_a_sub_agent_holding_its_work_is_sent_back_and_its_starter_must_watch_it),
     *_cases(_an_ended_jobs_scratch_goes_but_what_it_keeps_and_a_full_disk_is_said),
     *_cases(_a_delete_path_s_bare_variables_are_guarded_and_nothing_else_moves, "sent, runs", _RM_ROWS),
 ]

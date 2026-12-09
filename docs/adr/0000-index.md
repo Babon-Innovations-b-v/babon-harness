@@ -37,6 +37,7 @@ bare "ADR-NNNN".
 | [0002](0002-no-loose-files-outside-the-carve-out.md) | No loose files outside the carve-out | accepted |
 | [0003](0003-a-new-markdown-file-needs-a-yes.md) | A new markdown file needs the owner's go-ahead | accepted |
 | [0004](0004-one-language-on-the-engineering-surface.md) | One language on the engineering surface | accepted |
+| [0005](0005-background-work-is-always-watched.md) | Background work is always watched by a Monitor; a sub-agent never parks on its own | accepted |
 
 ### Architecture
 

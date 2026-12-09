@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """Hook: a sub-agent closes when its work is done, never sits open waiting on its own background work.
 
+Since 2026-12-09 two of its moments block instead of advise, once each: a sub-agent that ends its turn holding its own
+background work is sent back to finish or hand it back, and the session that started it cannot end its own turn while
+such an agent is written down and unwatched (a 7,600 s recompute sat idle for two hours on a "waiting" sub-agent whose
+starter had gone quiet too; the advice alone never reached anyone).
+
 Two things left agents open in the task list for hours. A sub-agent started a long command with ``run_in_background``
 (a copy, a render, a test run) and ended its turn "waiting" on it: a sub-agent with background work of its own stays
 open until that work ends. And a sub-agent's final report arrived, but the session that started it never stopped it
@@ -8,15 +13,22 @@ open until that work ends. And a sub-agent's final report arrived, but the sessi
 
 - ``SubagentStart``: every sub-agent gets the hand-back rule (``HAND_BACK``) as context, whatever its brief says.
 - ``PreToolUse`` on a sub-agent's ``run_in_background`` Bash call: the same rule once more, beside that call.
-- ``SubagentStop`` of a background sub-agent: the agent is written down as finished, or as holding its own background
-  work when a background command or Monitor it started has not ended.
+- ``SubagentStop`` of a background sub-agent: the agent is written down only when it holds its own background work (a
+  background command or Monitor it started has not ended). One that finished with none is closed already: its
+  completion notice is its end, and TaskStop answers "not running" (#145 in the source repository: finished agents
+  and workflow agents named on every prompt hid the real ones). A workflow's agent is never written down.
+- ``SubagentStop`` of a sub-agent holding its own background work: blocked once (``stop_hook_active`` lets the second
+  stop through), with the instruction to finish that work in the foreground or hand it back detached.
 - ``PostToolUse`` and ``UserPromptSubmit`` in the session that started it: the session is told to close each agent
   written down (TaskStop), at most ``REMINDERS`` times an agent.
+- ``Stop`` of that session while an agent is written down as holding work: blocked once per agent, with the
+  instruction to arm a Monitor on that work (progress, every failure, a stall line) or to close the agent.
 - ``PreToolUse`` on TaskStop, or the agent starting again (``SubagentStart``): the agent is crossed off.
 
 The project may add its own way to start a run detached (``agent_close.detached`` in .claude/project.json).
 
-FAILURE POLICY: fail-open. Anything unreadable exits 0 with no output. Nothing here ever blocks: exit 0 always.
+FAILURE POLICY: fail-open. Anything unreadable exits 0 with no output. The two blocks above are the only blocks, each
+at most once per agent and never when ``stop_hook_active`` says the stop is already a second try; exit 0 always.
 """
 
 import json
@@ -88,14 +100,78 @@ def ran_in_background(agent_transcript):
         return True
 
 
+STAY = (
+    "You still hold background work you started ({held}). A sub-agent is not reliably woken by its own background "
+    "events, so ending your turn now leaves you idle and that work unwatched, often for hours. Do not end your turn "
+    "this way. Either stop it and run the command itself in the foreground (no run_in_background) when it ends "
+    "within 10 minutes, or hand it back: stop it (TaskStop), start it detached (setsid nohup "
+    "<command> > <log> 2>&1 < /dev/null &) and return your final report with its pid, its log, the command that checks "
+    "it and the line that means it ended, so the session that started you watches it with Monitor."
+)
+WATCH = (
+    "Sub-agent {agent} is parked on its own background work ({held}) and nothing in this session watches it. Before "
+    "ending your turn, arm Monitor on that work's log or output with a filter that prints progress, every failure "
+    "state and a stall line after 10 minutes without change; or SendMessage it to hand the work back detached; or "
+    "TaskStop {agent} when nothing it runs must survive."
+)
+
+
+def watched(payload):
+    """Whether this sub-agent is one the ledger keeps: a background agent of the session's own, never a workflow's."""
+    kind = str(payload.get("agent_type") or "")
+    return bool(payload.get("agent_id")) and "workflow" not in kind.lower() \
+        and ran_in_background(payload.get("agent_transcript_path"))
+
+
+def done_with(record):
+    """Whether a record has nothing left to say: reminded REMINDERS times, and its starter's stop refused if held."""
+    return record["said"] >= REMINDERS and (record.get("stop_raised") or not record["held"])
+
+
+def keep(path, record):
+    """Write the record back, or drop it once it has nothing left to say."""
+    if done_with(record):
+        path.unlink(missing_ok=True)
+    else:
+        path.write_text(json.dumps(record))
+
+
+def stay(payload):
+    """SubagentStop: the block that sends back a sub-agent holding its own background work, or ''."""
+    if payload.get("stop_hook_active") or not watched(payload):
+        return ""
+    held = held_work(payload.get("agent_transcript_path"))
+    return STAY.format(held=", ".join(held)) if held else ""
+
+
+def watch(payload):
+    """Stop of the starting session: the block for agents written down as parked and not yet raised here, or ''."""
+    if payload.get("stop_hook_active"):
+        return ""
+    folder = ledger(payload)
+    lines = []
+    for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
+        record = json.loads(path.read_text())
+        if record["held"] and not record.get("stop_raised"):
+            record["stop_raised"] = True
+            keep(path, record)
+            lines.append(WATCH.format(agent=record["agent"], held=", ".join(record["held"])))
+    return " ".join(lines)
+
+
 def write_down(payload):
     """SubagentStop: record a background sub-agent as finished or as holding its own background work."""
     agent, transcript = payload.get("agent_id"), payload.get("agent_transcript_path")
     folder = ledger(payload)
-    if not agent or not ran_in_background(transcript) or (folder / f"{agent}.closed").exists():
+    kind = str(payload.get("agent_type") or "")
+    if not watched(payload) or (folder / f"{agent}.closed").exists():
+        return
+    held = held_work(transcript)
+    if not held:
+        (folder / f"{agent}.json").unlink(missing_ok=True)
         return
     folder.mkdir(parents=True, exist_ok=True)
-    record = {"agent": agent, "type": payload.get("agent_type") or "", "held": held_work(transcript), "said": 0}
+    record = {"agent": agent, "type": kind, "held": held, "said": 0}
     (folder / f"{agent}.json").write_text(json.dumps(record))
 
 
@@ -114,11 +190,10 @@ def reminder(folder):
     lines = []
     for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
         record = json.loads(path.read_text())
+        if record["said"] >= REMINDERS:
+            continue
         record["said"] += 1
-        if record["said"] < REMINDERS:
-            path.write_text(json.dumps(record))
-        else:
-            path.unlink()
+        keep(path, record)
         agent = record["agent"]
         if record["held"]:
             lines.append(f"Sub-agent {agent} ended its turn holding its own background work "
@@ -153,11 +228,25 @@ def answer(payload):
     return ""
 
 
+def block(payload):
+    """The reason a stop is refused this once, or '' to let it through."""
+    event = payload.get("hook_event_name")
+    if event == "SubagentStop":
+        return stay(payload)
+    if event == "Stop" and not payload.get("agent_id"):
+        return watch(payload)
+    return ""
+
+
 def main():
     try:
         payload = json.load(sys.stdin)
-        said = answer(payload) if isinstance(payload, dict) else ""
+        refused = block(payload) if isinstance(payload, dict) else ""
+        said = "" if refused else answer(payload) if isinstance(payload, dict) else ""
     except Exception:  # fail-open: a broken hook must never wedge a tool call or a sub-agent
+        sys.exit(0)
+    if refused:
+        print(json.dumps({"decision": "block", "reason": refused}))
         sys.exit(0)
     if said:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": payload["hook_event_name"],
