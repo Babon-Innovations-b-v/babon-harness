@@ -33,11 +33,11 @@ Then start phase 1 without waiting, unless they object.
 
 1. Verify the prerequisites print a version: `git --version`, `curl --version`, `python3 --version`, `uv --version`, `claude --version`. `uv` missing: install it with the astral.sh script, no sudo. `git`, `curl` or `python3` missing: stop and give the one copy-paste line from SKILL.md.
 2. Install the GitHub CLI if missing, WITHOUT sudo: resolve the latest tag from `https://api.github.com/repos/cli/cli/releases/latest`, download the release archive for this OS and `uname -m`, extract the `gh` binary to `~/.local/bin/gh`, `chmod +x`, make sure `~/.local/bin` is on PATH. Verify `gh --version`.
-3. Log in (**question 1**): ask whether they have a GitHub account; if not, send them to github.com/signup and wait. Then `gh auth login --hostname github.com --git-protocol https --web` and `gh auth setup-git`.
+3. Log in (**question 1**): ask whether they have a GitHub account; if not, send them to github.com/signup and wait. Then `gh auth login --hostname github.com --git-protocol https --web --scopes project,workflow` (the board and the workflow file need both) and `gh auth setup-git`.
 4. If `git config user.name` or `user.email` is empty, set them from `gh api user` (the noreply email if none is public).
 5. Give them their own private copy. Test **visibility**, not ownership, and always pass the origin URL explicitly (a bare `gh repo view` prefers the `upstream` remote this step creates). Make the private copy unless origin is both theirs and private:
    - Read where origin came from first: `gh repo view "$(git remote get-url origin)" --json parent --jq '.parent | if . then .owner.login + "/" + .name else empty end'`. Empty means a plain clone, so rename origin to `upstream`; non-empty means a fork, so point `upstream` at that parent.
-   - `gh repo create harness --private` under their account (add a short suffix if the name is taken, tell them which), add it as `origin`, `git push -u origin main`.
+   - `gh repo create harness --private` under their account (add a short suffix if the name is taken, tell them which), add it as `origin`, `git push -u origin main`, then `gh repo set-default <owner>/<name>`: without it `gh`, and so step 6, picks `upstream`.
    - Why it must be private: their minutes, their memory notes and their assistant's people list land in this repository.
 6. Run `python3 .claude/scripts/setup-github.py`, which writes the repo, owner, board and people into `.claude/project.json`. Commit and push the result.
 7. Run `bash .claude/scripts/bootstrap.sh` from the repo root (hooks path, memory link, the repository index). One sentence: this makes my notes about your setup live inside the project.
