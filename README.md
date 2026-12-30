@@ -42,15 +42,33 @@ Costs and details: [setup/reference](docs/bible.md#setupreference).
 
 ## Quick start
 
+On Linux (Ubuntu 24.04 or newer), macOS with Homebrew, or Windows (first `wsl --install Ubuntu` in PowerShell, then in the Ubuntu window):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Babon-Innovations-b-v/babon-harness/main/.claude/scripts/setup.sh | bash -s -- my-company
+```
+
+It installs what is missing, logs you in to GitHub, and makes `my-company` a private repository on your account with its labels and board. Then open a new terminal:
+
+```bash
+cd my-company
+claude
+```
+
+Describe your first piece of work, or say `set up my harness` for the whole stack. `bash .claude/scripts/setup.sh --check` only reports what is missing.
+
+Prefer the manual route? Install the requirements above, then:
+
 ```bash
 git clone https://github.com/Babon-Innovations-b-v/babon-harness.git my-company
 cd my-company
+git remote rename origin upstream
+gh repo create my-company --private --source . --remote origin --push
+gh repo set-default "$(git remote get-url origin)"
 bash .claude/scripts/bootstrap.sh                 # git hooks, index, gh check
 python3 .claude/scripts/setup-github.py --board   # labels, board, .claude/project.json
 claude
 ```
-
-Then describe your first piece of work. For the whole stack, say `set up my harness`.
 
 The workflow is built for `claude --dangerously-skip-permissions`, which gives the agent your shell. Read [Permissions](docs/bible.md#setupreference) first.
 
